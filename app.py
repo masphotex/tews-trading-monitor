@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import os
@@ -54,17 +53,78 @@ def oi_text(value):
 
 
 def wita_text(value):
-    if value is None or pd.isna(value):
+    """Format waktu menjadi WITA. Timestamp tanpa zona dianggap UTC."""
+    if value is None:
         return "—"
 
-    ts = pd.Timestamp(value)
+    try:
+        ts = pd.Timestamp(value)
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+
+    if pd.isna(ts):
+        return "—"
 
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
 
-    return ts.tz_convert("Asia/Makassar").strftime(
-        "%d-%m-%Y %H:%M:%S"
-    )
+    return ts.tz_convert(WITA).strftime("%d-%m-%Y %H:%M:%S")
+
+
+def _has_time_value(value):
+    if value is None:
+        return False
+    try:
+        return not bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def get_candle_close_time(data):
+    """Ambil waktu tutup candle dengan fallback untuk candle 1 jam.
+
+    Prioritas:
+    1. last_candle_close_time dari hasil assess_market.
+    2. candle_close_time dari baris terakhir DataFrame.
+    3. timestamp pembukaan candle + 1 jam.
+
+    Fallback nomor 3 mengasumsikan timestamp adalah waktu pembukaan candle UTC
+    dan timeframe yang dipakai TEWS adalah 1h.
+    """
+    latest = None
+
+    if isinstance(data, dict):
+        direct_time = data.get("last_candle_close_time")
+        if _has_time_value(direct_time):
+            return direct_time
+
+        frame = data.get("indicators")
+        if isinstance(frame, pd.DataFrame) and not frame.empty:
+            latest = frame.iloc[-1]
+
+    elif isinstance(data, pd.DataFrame):
+        if not data.empty:
+            latest = data.iloc[-1]
+
+    elif isinstance(data, pd.Series):
+        latest = data
+
+    if latest is None:
+        return None
+
+    close_time = latest.get("candle_close_time")
+    if _has_time_value(close_time):
+        return close_time
+
+    open_time = latest.get("timestamp")
+    if not _has_time_value(open_time):
+        return None
+
+    parsed_open_time = pd.to_datetime(open_time, utc=True, errors="coerce")
+    if pd.isna(parsed_open_time):
+        return None
+
+    return parsed_open_time + pd.Timedelta(hours=1)
 
 
 st.title("Trading Early Warning System")
@@ -135,9 +195,7 @@ if auto_refresh:
     )
 
 
-max_age = int(
-    os.getenv("MAX_CRYPTO_DATA_AGE_MINUTES", "90")
-)
+max_age = int(os.getenv("MAX_CRYPTO_DATA_AGE_MINUTES", "90"))
 
 rows = []
 market_results = []
@@ -162,7 +220,9 @@ with st.spinner("Mengambil dan memvalidasi data pasar..."):
             market_results.append((symbol, result))
 
             if result.get("status") == "OK":
-                frames[symbol] = result.get("indicators")
+                indicators = result.get("indicators")
+                if isinstance(indicators, pd.DataFrame) and not indicators.empty:
+                    frames[symbol] = indicators
 
             rows.append({
                 "Pasar": symbol,
@@ -179,7 +239,7 @@ with st.spinner("Mengambil dan memvalidasi data pasar..."):
                 "Open Interest USD": result.get("open_interest"),
                 "Usia Data (menit)": result.get("age_min"),
                 "Waktu Candle Tutup WITA": wita_text(
-                    result.get("last_candle_close_time")
+                    get_candle_close_time(result)
                 ),
                 "Alasan": "; ".join(result.get("reasons", []))
                 or result.get("reason", "—"),
@@ -293,7 +353,7 @@ for symbol, result in market_results:
 
         st.caption(
             "Candle terakhir ditutup (WITA): "
-            + wita_text(result.get("last_candle_close_time"))
+            + wita_text(get_candle_close_time(result))
         )
 
         st.caption(
@@ -322,29 +382,39 @@ with st.expander("Tabel lengkap seluruh aset"):
 st.subheader("2 · Pemantauan Makro Global")
 
 macro_rows = []
-
-max_macro_age = int(
-    os.getenv("MAX_MACRO_DATA_AGE_HOURS", "30")
-)
+max_macro_age = int(os.getenv("MAX_MACRO_DATA_AGE_HOURS", "30"))
 
 for name, item in macro.items():
-    ts = item.get("timestamp")
+    raw_timestamp = item.get("timestamp")
+
+    if raw_timestamp is not None:
+        ts_utc = pd.to_datetime(
+            raw_timestamp,
+            utc=True,
+            errors="coerce",
+        )
+    else:
+        ts_utc = pd.NaT
 
     age_hours = (
-        (datetime.now().astimezone() - ts).total_seconds() / 3600
-        if ts else None
+        (pd.Timestamp.now(tz="UTC") - ts_utc).total_seconds() / 3600
+        if not pd.isna(ts_utc)
+        else None
     )
 
+    value = item.get("value")
+    value_available = value is not None and not pd.isna(value)
+
     valid = (
-        item.get("value") is not None
+        value_available
         and age_hours is not None
-        and age_hours <= max_macro_age
+        and 0 <= age_hours <= max_macro_age
     )
 
     macro_rows.append({
         "Instrumen": name,
-        "Harga Terakhir": item.get("value"),
-        "Waktu Data WITA": wita_text(ts),
+        "Harga Terakhir": value,
+        "Waktu Data WITA": wita_text(raw_timestamp),
         "Usia Data (jam)": (
             round(age_hours, 1)
             if age_hours is not None else None
@@ -370,61 +440,70 @@ st.caption(
 st.subheader("3 · Analisis Teknikal")
 
 if frames:
-    symbol = st.selectbox(
+    chart_symbol = st.selectbox(
         "Pilih grafik aset",
         list(frames),
     )
 
-    frame = frames.get(symbol)
+    frame = frames.get(chart_symbol)
 
-    if frame is not None and not frame.empty:
-        fig = go.Figure()
+    if isinstance(frame, pd.DataFrame) and not frame.empty:
+        required_columns = {"timestamp", "open", "high", "low", "close"}
+        missing_columns = required_columns.difference(frame.columns)
 
-        fig.add_trace(
-            go.Candlestick(
-                x=frame.timestamp,
-                open=frame.open,
-                high=frame.high,
-                low=frame.low,
-                close=frame.close,
-                name="Harga",
+        if missing_columns:
+            st.warning(
+                "Grafik tidak dapat ditampilkan. Kolom data tidak tersedia: "
+                + ", ".join(sorted(missing_columns))
             )
-        )
+        else:
+            fig = go.Figure()
 
-        fig.add_trace(
-            go.Scatter(
-                x=frame.timestamp,
-                y=frame.ema20,
-                name="EMA 20",
+            fig.add_trace(
+                go.Candlestick(
+                    x=frame["timestamp"],
+                    open=frame["open"],
+                    high=frame["high"],
+                    low=frame["low"],
+                    close=frame["close"],
+                    name="Harga",
+                )
             )
-        )
 
-        fig.add_trace(
-            go.Scatter(
-                x=frame.timestamp,
-                y=frame.ema50,
-                name="EMA 50",
+            if "ema20" in frame.columns:
+                fig.add_trace(
+                    go.Scatter(
+                        x=frame["timestamp"],
+                        y=frame["ema20"],
+                        name="EMA 20",
+                    )
+                )
+
+            if "ema50" in frame.columns:
+                fig.add_trace(
+                    go.Scatter(
+                        x=frame["timestamp"],
+                        y=frame["ema50"],
+                        name="EMA 50",
+                    )
+                )
+
+            fig.update_layout(
+                height=480,
+                xaxis_rangeslider_visible=False,
+                margin=dict(l=10, r=10, t=30, b=10),
+                legend=dict(orientation="h"),
             )
-        )
 
-        fig.update_layout(
-            height=480,
-            xaxis_rangeslider_visible=False,
-            margin=dict(l=10, r=10, t=30, b=10),
-            legend=dict(orientation="h"),
-        )
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+            )
 
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-        )
-
-        latest = frame.iloc[-1]
-
-        st.caption(
-            "Candle terakhir pada grafik ditutup (WITA): "
-            + wita_text(latest["candle_close_time"])
-        )
+            st.caption(
+                "Candle terakhir pada grafik ditutup (WITA): "
+                + wita_text(get_candle_close_time(frame))
+            )
 else:
     st.info(
         "Grafik belum tersedia karena data belum lolos validasi."
