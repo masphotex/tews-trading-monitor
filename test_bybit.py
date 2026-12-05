@@ -8,7 +8,7 @@ url = "https://www.okx.com/api/v5/market/ticker"
 try:
     response = requests.get(
         url,
-        params={"instId": "BTC-USDT"},
+        params={"instId": "BTC-USDT-SWAP"},
         timeout=15
     )
 
