@@ -1,110 +1,252 @@
 
 from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    required = {
+        "timestamp", "candle_close_time",
+        "open", "high", "low", "close", "volume",
+    }
+
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(
+            "Kolom data tidak tersedia: " + ", ".join(sorted(missing))
+        )
+
     x = df.copy()
-    c, h, l = x.close, x.high, x.low
+
+    for col in ["open", "high", "low", "close", "volume"]:
+        x[col] = pd.to_numeric(x[col], errors="coerce")
+
+    x["timestamp"] = pd.to_datetime(
+        x["timestamp"], utc=True, errors="coerce"
+    )
+    x["candle_close_time"] = pd.to_datetime(
+        x["candle_close_time"], utc=True, errors="coerce"
+    )
+
+    x = (
+        x.dropna(subset=[
+            "timestamp", "candle_close_time",
+            "open", "high", "low", "close", "volume",
+        ])
+        .sort_values("timestamp")
+        .drop_duplicates(subset=["timestamp"])
+        .reset_index(drop=True)
+    )
+
+    if x.empty:
+        raise ValueError("Tidak ada data candle valid.")
+
+    if (
+        (x["close"] <= 0).any()
+        or (x["volume"] < 0).any()
+        or (x["high"] < x["low"]).any()
+    ):
+        raise ValueError("Ditemukan harga atau volume yang tidak valid.")
+
+    c = x["close"]
+    h = x["high"]
+    l = x["low"]
+
+    # Exponential Moving Average
     x["ema20"] = c.ewm(span=20, adjust=False).mean()
     x["ema50"] = c.ewm(span=50, adjust=False).mean()
+
+    # Relative Strength Index (Wilder smoothing)
     delta = c.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+
+    gain = delta.clip(lower=0).ewm(
+        alpha=1 / 14, adjust=False
+    ).mean()
+
+    loss = (-delta.clip(upper=0)).ewm(
+        alpha=1 / 14, adjust=False
+    ).mean()
+
     rs = gain / loss.replace(0, np.nan)
-    x["rsi14"] = 100 - (100 / (1 + rs))
+    rsi = 100 - (100 / (1 + rs))
+
+    rsi = rsi.mask((loss == 0) & (gain > 0), 100)
+    rsi = rsi.mask((gain == 0) & (loss > 0), 0)
+    rsi = rsi.mask((gain == 0) & (loss == 0), 50)
+
+    x["rsi14"] = rsi
+
+    # Average True Range (Wilder smoothing)
     prev_close = c.shift(1)
-    tr = pd.concat([(h-l), (h-prev_close).abs(), (l-prev_close).abs()], axis=1).max(axis=1)
-    x["atr14"] = tr.ewm(alpha=1/14, adjust=False).mean()
-    x["atr_pct"] = x.atr14 / c * 100
-    x["volume_sma20"] = x.volume.rolling(20).mean()
-    x["volume_ratio"] = x.volume / x.volume_sma20.replace(0, np.nan)
+
+    tr = pd.concat(
+        [
+            h - l,
+            (h - prev_close).abs(),
+            (l - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+
+    x["atr14"] = tr.ewm(
+        alpha=1 / 14, adjust=False
+    ).mean()
+
+    x["atr_pct"] = x["atr14"] / c * 100
+
+    # Volume ratio: volume kuotasi dalam USDT
+    x["volume_sma20"] = x["volume"].rolling(20).mean()
+
+    x["volume_ratio"] = (
+        x["volume"] / x["volume_sma20"].replace(0, np.nan)
+    )
+
     x["return_1h_pct"] = c.pct_change() * 100
+
     return x
 
 
-def assess_market(df: pd.DataFrame, derivatives: dict, max_age_minutes=90):
+def assess_market(
+    df: pd.DataFrame,
+    derivatives: dict,
+    max_age_minutes: int = 90,
+):
     if df is None or len(df) < 60:
         return {
-            "status": "DATA UNAVAILABLE",
-            "reason": "Data candle kurang dari 60",
-            "score": None
+            "status": "DATA_TIDAK_CUKUP",
+            "reason": "Data candle tertutup kurang dari 60.",
+            "score": None,
         }
 
-    x = add_indicators(df).dropna(
+    try:
+        x = add_indicators(df)
+
+    except Exception as exc:
+        return {
+            "status": "DATA_TIDAK_VALID",
+            "reason": str(exc)[:200],
+            "score": None,
+        }
+
+    x = x.dropna(
         subset=["ema20", "ema50", "rsi14", "atr_pct"]
     )
 
     if x.empty:
         return {
-            "status": "DATA UNAVAILABLE",
-            "reason": "Indikator gagal dihitung",
-            "score": None
+            "status": "DATA_TIDAK_VALID",
+            "reason": "Indikator gagal dihitung.",
+            "score": None,
         }
 
     last = x.iloc[-1]
-    age = (
-        pd.Timestamp.now(tz="UTC") - last.timestamp
-    ).total_seconds() / 60
 
-    if age > max_age_minutes:
+    # Validasi menggunakan waktu candle ditutup,
+    # bukan waktu candle mulai.
+    now = pd.Timestamp.now(tz="UTC")
+    closed_at = pd.Timestamp(last["candle_close_time"])
+
+    age_seconds = (now - closed_at).total_seconds()
+
+    if age_seconds < -120:
         return {
-            "status": "STALE DATA",
-            "reason": f"Candle terakhir berusia {age:.0f} menit",
+            "status": "WAKTU_DATA_TIDAK_VALID",
+            "reason": "Waktu candle berada di masa depan.",
             "score": None,
-            "age_min": age
         }
 
+    age_minutes = max(0.0, age_seconds / 60)
+
+    if age_minutes > max_age_minutes:
+        return {
+            "status": "DATA_KEDALUWARSA",
+            "reason": (
+                f"Candle terakhir ditutup {age_minutes:.0f} menit lalu."
+            ),
+            "score": None,
+            "age_min": age_minutes,
+        }
+
+    # Skor arah, bukan sinyal entry.
     score = 0
     reasons = []
 
     if last.close > last.ema20 > last.ema50:
         score += 2
-        reasons.append("Harga di atas EMA20 dan EMA50: struktur bullish")
+        reasons.append(
+            "Harga di atas EMA20 dan EMA50: struktur bullish."
+        )
+
     elif last.close < last.ema20 < last.ema50:
         score -= 2
-        reasons.append("Harga di bawah EMA20 dan EMA50: struktur bearish")
+        reasons.append(
+            "Harga di bawah EMA20 dan EMA50: struktur bearish."
+        )
+
     else:
-        reasons.append("Struktur EMA belum searah")
+        reasons.append(
+            "EMA belum menunjukkan arah yang sejalan."
+        )
 
     if last.rsi14 >= 60:
         score += 1
-        reasons.append("Momentum RSI positif")
+        reasons.append("Momentum RSI positif.")
+
     elif last.rsi14 <= 40:
         score -= 1
-        reasons.append("Momentum RSI negatif")
+        reasons.append("Momentum RSI negatif.")
+
     else:
-        reasons.append("RSI netral")
+        reasons.append("Momentum RSI netral.")
 
-    if pd.notna(last.volume_ratio) and last.volume_ratio >= 1.5:
-        reasons.append("Peningkatan volume terdeteksi")
+    if (
+        pd.notna(last.volume_ratio)
+        and last.volume_ratio >= 1.5
+    ):
+        reasons.append(
+            "Volume lebih besar dari 1,5 kali rata-rata 20 candle."
+        )
 
-    fr = derivatives.get("funding_rate")
+    # Funding Rate hanya menjadi konteks risiko.
+    funding = derivatives.get("funding_rate")
 
-    if fr is not None:
-        if fr > 0.0005:
-            reasons.append("Funding positif tinggi: risiko posisi long terlalu padat")
-        elif fr < -0.0005:
-            reasons.append("Funding negatif tinggi: risiko posisi short terlalu padat")
+    if funding is not None:
+        if funding > 0.0005:
+            reasons.append(
+                "Funding positif tinggi: posisi LONG berpotensi padat."
+            )
+        elif funding < -0.0005:
+            reasons.append(
+                "Funding negatif tinggi: posisi SHORT berpotensi padat."
+            )
 
-    vol = float(last.atr_pct)
+    # Batas ATR berikut masih heuristik awal.
+    # Belum dikalibrasi dengan backtest per aset.
+    volatility = float(last.atr_pct)
 
-    risk = (
-        "TINGGI" if vol >= 2.0
-        else "MENINGKAT" if vol >= 1.0
-        else "NORMAL"
-    )
-
-    if abs(float(last.return_1h_pct or 0)) >= 2.5:
+    if volatility >= 2.0:
         risk = "TINGGI"
-        reasons.append("Pergerakan candle 1 jam besar: peringatan volatilitas")
+    elif volatility >= 1.0:
+        risk = "MENINGKAT"
+    else:
+        risk = "NORMAL"
 
-    bias = (
-        "PANTAU BULLISH" if score >= 2
-        else "PANTAU BEARISH" if score <= -2
-        else "NETRAL / TUNGGU"
-    )
+    # Pergerakan satu candle yang ekstrem menaikkan risiko.
+    hourly_return = float(last.return_1h_pct or 0)
+
+    if abs(hourly_return) >= 2.5:
+        risk = "TINGGI"
+        reasons.append(
+            "Pergerakan candle 1 jam ekstrem: waspada volatilitas."
+        )
+
+    if score >= 2:
+        bias = "PANTAU BULLISH"
+    elif score <= -2:
+        bias = "PANTAU BEARISH"
+    else:
+        bias = "NETRAL / TUNGGU"
 
     return {
         "status": "OK",
@@ -113,15 +255,18 @@ def assess_market(df: pd.DataFrame, derivatives: dict, max_age_minutes=90):
         "score": score,
         "price": float(last.close),
         "rsi14": float(last.rsi14),
-        "atr_pct": vol,
+        "atr_pct": volatility,
         "volume_ratio": (
-            None if pd.isna(last.volume_ratio)
+            None
+            if pd.isna(last.volume_ratio)
             else float(last.volume_ratio)
         ),
-        "funding_rate": fr,
+        "funding_rate": funding,
         "open_interest": derivatives.get("open_interest"),
-        "last_candle": last.timestamp,
-        "age_min": age,
+        "derivative_warnings": derivatives.get("warnings", []),
+        "last_candle": last["timestamp"],
+        "last_candle_close_time": closed_at,
+        "age_min": age_minutes,
         "reasons": reasons,
         "indicators": x,
     }
