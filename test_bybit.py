@@ -1,25 +1,95 @@
+
 import streamlit as st
 import requests
 
-st.title("TEWS - OKX API Connection Test")
+st.set_page_config(page_title="TEWS - OKX API Test", layout="wide")
+st.title("TEWS - OKX Perpetual API Diagnostic")
 
-url = "https://www.okx.com/api/v5/market/ticker"
+BASE_URL = "https://www.okx.com"
+INST_ID = "BTC-USDT-SWAP"
 
-try:
-    response = requests.get(
-        url,
-        params={"instId": "BTC-USDT-SWAP"},
-        timeout=15
-    )
+tests = [
+    {
+        "name": "1. Ticker / Harga BTC",
+        "path": "/api/v5/market/ticker",
+        "params": {"instId": INST_ID},
+    },
+    {
+        "name": "2. Open Interest (OI)",
+        "path": "/api/v5/public/open-interest",
+        "params": {"instType": "SWAP", "instId": INST_ID},
+    },
+    {
+        "name": "3. Funding Rate",
+        "path": "/api/v5/public/funding-rate",
+        "params": {"instId": INST_ID},
+    },
+    {
+        "name": "4. Candlestick 1 Jam (OHLCV)",
+        "path": "/api/v5/market/candles",
+        "params": {"instId": INST_ID, "bar": "1H", "limit": "5"},
+    },
+]
 
-    st.write("HTTP Status:", response.status_code)
-    data = response.json()
-    st.json(data)
+session = requests.Session()
+session.headers.update({"User-Agent": "TEWS-OKX-Diagnostic/1.0"})
 
-    if response.status_code == 200 and data.get("code") == "0":
-        st.success("BERHASIL: Streamlit Cloud dapat mengakses OKX.")
+results = []
+
+for test in tests:
+    st.divider()
+    st.subheader(test["name"])
+
+    try:
+        response = session.get(
+            BASE_URL + test["path"],
+            params=test["params"],
+            timeout=20,
+        )
+
+        st.write("HTTP Status:", response.status_code)
+
+        try:
+            data = response.json()
+        except ValueError:
+            st.error("Respons bukan JSON.")
+            st.code(response.text[:1000])
+            results.append((test["name"], False))
+            continue
+
+        api_ok = (
+            response.status_code == 200
+            and str(data.get("code")) == "0"
+        )
+
+        if api_ok:
+            st.success("BERHASIL")
+            results.append((test["name"], True))
+        else:
+            st.error("GAGAL - API mengembalikan error.")
+            results.append((test["name"], False))
+
+        st.json(data)
+
+    except requests.RequestException as error:
+        st.error(f"Koneksi gagal: {error}")
+        results.append((test["name"], False))
+
+st.divider()
+st.subheader("Ringkasan hasil tes")
+
+passed = sum(1 for _, ok in results if ok)
+total = len(results)
+
+st.metric("Endpoint berhasil", f"{passed}/{total}")
+
+for name, ok in results:
+    if ok:
+        st.write(f"BERHASIL — {name}")
     else:
-        st.error("GAGAL: OKX mengembalikan respons error.")
+        st.write(f"GAGAL — {name}")
 
-except Exception as e:
-    st.error(f"Koneksi gagal: {e}")
+if passed == total:
+    st.success("Semua endpoint OKX berhasil diakses dari Streamlit Cloud.")
+else:
+    st.warning("Ada endpoint yang belum berhasil. Periksa detail respons di atas.")
