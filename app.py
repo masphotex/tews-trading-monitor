@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from dotenv import load_dotenv
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from dotenv import load_dotenv
 from streamlit_autorefresh import st_autorefresh
 
 from tews.providers import WATCHLIST, fetch_crypto, fetch_macro
@@ -16,21 +17,66 @@ from tews.alerts import send_telegram
 
 load_dotenv()
 
+WITA = ZoneInfo("Asia/Makassar")
+
 st.set_page_config(
     page_title="TEWS | Sistem Peringatan Dini Trading",
     page_icon="📡",
     layout="wide",
 )
 
+STATUS_LABELS = {
+    "OK": "DATA VALID",
+    "DATA_TIDAK_CUKUP": "DATA BELUM CUKUP",
+    "DATA_TIDAK_VALID": "DATA TIDAK VALID",
+    "DATA_KEDALUWARSA": "DATA KEDALUWARSA",
+    "WAKTU_DATA_TIDAK_VALID": "WAKTU DATA TIDAK VALID",
+    "ERROR": "GAGAL MENGAMBIL DATA",
+}
+
+
+def number_text(value, digits=2):
+    if value is None or pd.isna(value):
+        return "—"
+    return f"{float(value):,.{digits}f}"
+
+
+def funding_text(value):
+    if value is None or pd.isna(value):
+        return "—"
+    return f"{float(value) * 100:.4f}%"
+
+
+def oi_text(value):
+    if value is None or pd.isna(value):
+        return "—"
+    return f"${float(value):,.0f}"
+
+
+def wita_text(value):
+    if value is None or pd.isna(value):
+        return "—"
+
+    ts = pd.Timestamp(value)
+
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+
+    return ts.tz_convert("Asia/Makassar").strftime(
+        "%d-%m-%Y %H:%M:%S"
+    )
+
+
 st.title("Trading Early Warning System")
+
 st.caption(
-    "Pemantauan multi-pasar · Kripto OKX + Emas + Forex · "
-    "Timeframe 1 Jam · Hanya Pemantauan"
+    "Pemantauan multi-pasar · OKX Perpetual · Emas · Forex · "
+    "Timeframe utama 1 jam · Zona waktu WITA"
 )
 
 st.warning(
-    "Hanya untuk pemantauan informasi. Tidak ada order yang dibuat "
-    "dan tidak menggunakan izin trading akun exchange."
+    "TEWS hanya untuk pemantauan dan analisis. "
+    "Tidak melakukan transaksi otomatis dan bukan jaminan profit."
 )
 
 
@@ -43,10 +89,9 @@ with st.sidebar:
     st.header("Panel Kontrol")
 
     selected = st.multiselect(
-        "Daftar pantauan kripto",
+        "Aset kripto yang dipantau",
         list(WATCHLIST),
         default=list(WATCHLIST),
-        format_func=lambda x: x,
     )
 
     auto_refresh = st.toggle(
@@ -68,16 +113,16 @@ with st.sidebar:
     )
 
     st.caption(
-        "Data kripto diperbarui otomatis. "
-        "Data makro disimpan dalam cache selama 15 menit. "
-        "Pembaruan menggunakan polling, bukan streaming langsung."
+        "Data kripto diambil ulang setiap aplikasi dijalankan. "
+        "Data makro disimpan sementara selama 15 menit, "
+        "kecuali saat tombol Perbarui sekarang ditekan."
     )
 
     st.divider()
     st.subheader("Sumber Data")
     st.write("Kripto: OKX Public SWAP API")
     st.write("Makro: Yahoo Finance")
-    st.write("Eksekusi trading: Dinonaktifkan")
+    st.write("Eksekusi order: Nonaktif")
 
 
 if refresh:
@@ -90,76 +135,188 @@ if auto_refresh:
     )
 
 
-rows, frames, errors = [], {}, []
-
 max_age = int(
     os.getenv("MAX_CRYPTO_DATA_AGE_MINUTES", "90")
 )
 
-for symbol in selected:
-    try:
-        df, deriv = fetch_crypto(symbol, "1h", 250)
+rows = []
+market_results = []
+frames = {}
+errors = []
 
-        result = assess_market(df, deriv, max_age)
+with st.spinner("Mengambil dan memvalidasi data pasar..."):
+    for symbol in selected:
+        try:
+            df, derivatives = fetch_crypto(
+                symbol,
+                timeframe="1h",
+                limit=250,
+            )
 
-        frames[symbol] = result.get("indicators")
+            result = assess_market(
+                df,
+                derivatives,
+                max_age_minutes=max_age,
+            )
 
-        rows.append({
-            "Pasar": symbol,
-            "Status": result.get("status"),
-            "Arah": result.get("bias", "—"),
-            "Risiko": result.get("risk", "—"),
-            "Harga": result.get("price"),
-            "RSI": result.get("rsi14"),
-            "ATR %": result.get("atr_pct"),
-            "Funding": result.get("funding_rate"),
-            "Open Interest": result.get("open_interest"),
-            "Alasan": result.get(
-                "reason",
-                "; ".join(result.get("reasons", [])),
-            ),
-        })
+            market_results.append((symbol, result))
 
-    except Exception as exc:
-        errors.append(f"{symbol}: {exc}")
+            if result.get("status") == "OK":
+                frames[symbol] = result.get("indicators")
 
-        rows.append({
-            "Pasar": symbol,
-            "Status": "DATA TIDAK TERSEDIA",
-            "Arah": "—",
-            "Risiko": "TIDAK DIKETAHUI",
-            "Alasan": str(exc)[:150],
-        })
+            rows.append({
+                "Pasar": symbol,
+                "Status": STATUS_LABELS.get(
+                    result.get("status"),
+                    result.get("status", "TIDAK DIKETAHUI"),
+                ),
+                "Arah": result.get("bias", "—"),
+                "Risiko": result.get("risk", "—"),
+                "Harga": result.get("price"),
+                "RSI": result.get("rsi14"),
+                "ATR %": result.get("atr_pct"),
+                "Funding Rate": result.get("funding_rate"),
+                "Open Interest USD": result.get("open_interest"),
+                "Usia Data (menit)": result.get("age_min"),
+                "Waktu Candle Tutup WITA": wita_text(
+                    result.get("last_candle_close_time")
+                ),
+                "Alasan": "; ".join(result.get("reasons", []))
+                or result.get("reason", "—"),
+            })
+
+        except Exception as exc:
+            message = str(exc)[:180]
+            errors.append(f"{symbol}: {message}")
+
+            result = {
+                "status": "ERROR",
+                "reason": message,
+            }
+
+            market_results.append((symbol, result))
+
+            rows.append({
+                "Pasar": symbol,
+                "Status": "GAGAL MENGAMBIL DATA",
+                "Arah": "—",
+                "Risiko": "TIDAK DIKETAHUI",
+                "Alasan": message,
+            })
 
 
-macro = cached_macro()
+try:
+    macro = cached_macro()
+except Exception as exc:
+    macro = {}
+    st.error(f"Gagal mengambil data makro: {str(exc)[:180]}")
 
-st.session_state.snapshot = {
-    "rows": rows,
-    "frames": frames,
-    "macro": macro,
-    "errors": errors,
-    "time": datetime.now(timezone.utc),
-}
 
-snap = st.session_state.snapshot
+snapshot_time = datetime.now(WITA)
 
 st.caption(
-    "Pembaruan terakhir: "
-    f"{snap['time'].strftime('%d-%m-%Y %H:%M:%S UTC')}"
+    "Pembaruan dashboard terakhir (WITA): "
+    f"**{snapshot_time.strftime('%d-%m-%Y %H:%M:%S')}**"
 )
 
 st.subheader("1 · Kondisi Pasar Kripto")
 
-if snap["rows"]:
-    table = pd.DataFrame(snap["rows"])
-    st.dataframe(
-        table,
-        use_container_width=True,
-        hide_index=True,
-    )
-else:
-    st.info("Pilih minimal satu aset kripto di panel kontrol.")
+if refresh:
+    st.success("Permintaan pembaruan manual telah dijalankan.")
+
+if not market_results:
+    st.info("Pilih minimal satu aset kripto di Panel Kontrol.")
+
+for symbol, result in market_results:
+    with st.container(border=True):
+        st.markdown(f"### {symbol}")
+
+        status = result.get("status")
+        st.write(
+            f"**Status data:** "
+            f"{STATUS_LABELS.get(status, status or 'TIDAK DIKETAHUI')}"
+        )
+
+        if status != "OK":
+            st.warning(
+                result.get("reason", "Data belum dapat divalidasi.")
+            )
+            continue
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            st.metric(
+                "Harga terakhir",
+                number_text(result.get("price"), 2),
+            )
+
+            st.metric(
+                "Arah pasar",
+                result.get("bias", "—"),
+            )
+
+            st.metric(
+                "RSI (14)",
+                number_text(result.get("rsi14"), 1),
+            )
+
+        with col2:
+            st.metric(
+                "Tingkat risiko",
+                result.get("risk", "—"),
+            )
+
+            st.metric(
+                "ATR (%)",
+                number_text(result.get("atr_pct"), 2),
+            )
+
+            st.metric(
+                "Rasio volume",
+                number_text(result.get("volume_ratio"), 2),
+            )
+
+        col3, col4 = st.columns(2)
+
+        with col3:
+            st.write(
+                "**Funding Rate:** "
+                + funding_text(result.get("funding_rate"))
+            )
+
+        with col4:
+            st.write(
+                "**Open Interest:** "
+                + oi_text(result.get("open_interest"))
+            )
+
+        st.caption(
+            "Candle terakhir ditutup (WITA): "
+            + wita_text(result.get("last_candle_close_time"))
+        )
+
+        st.caption(
+            "Usia candle setelah penutupan: "
+            + number_text(result.get("age_min"), 1)
+            + " menit"
+        )
+
+        with st.expander("Alasan analisis"):
+            for reason in result.get("reasons", []):
+                st.write(f"• {reason}")
+
+            for warning in result.get("derivative_warnings", []):
+                st.warning(warning)
+
+
+with st.expander("Tabel lengkap seluruh aset"):
+    if rows:
+        st.dataframe(
+            pd.DataFrame(rows),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 
 st.subheader("2 · Pemantauan Makro Global")
@@ -170,53 +327,55 @@ max_macro_age = int(
     os.getenv("MAX_MACRO_DATA_AGE_HOURS", "30")
 )
 
-for name, item in snap["macro"].items():
+for name, item in macro.items():
     ts = item.get("timestamp")
 
-    age_h = (
-        (datetime.now(timezone.utc) - ts).total_seconds() / 3600
+    age_hours = (
+        (datetime.now().astimezone() - ts).total_seconds() / 3600
         if ts else None
     )
 
     valid = (
         item.get("value") is not None
-        and age_h is not None
-        and age_h <= max_macro_age
+        and age_hours is not None
+        and age_hours <= max_macro_age
     )
 
     macro_rows.append({
         "Instrumen": name,
         "Harga Terakhir": item.get("value"),
-        "Waktu UTC": (
-            ts.strftime("%d-%m-%Y %H:%M") if ts else "—"
-        ),
+        "Waktu Data WITA": wita_text(ts),
         "Usia Data (jam)": (
-            round(age_h, 1) if age_h is not None else None
+            round(age_hours, 1)
+            if age_hours is not None else None
         ),
         "Validasi": "OK" if valid else "KEDALUWARSA / TIDAK TERSEDIA",
     })
 
-st.dataframe(
-    pd.DataFrame(macro_rows),
-    use_container_width=True,
-    hide_index=True,
-)
+if macro_rows:
+    st.dataframe(
+        pd.DataFrame(macro_rows),
+        use_container_width=True,
+        hide_index=True,
+    )
+else:
+    st.warning("Data makro belum tersedia.")
 
 st.caption(
-    "Instrumen makro merupakan proksi pasar, bukan semuanya harga spot. "
-    "Data Yahoo Finance dapat mengalami keterlambatan atau tidak lengkap."
+    "Data Gold, EUR/USD, DXY, VIX, dan WTI merupakan proksi pasar "
+    "dari Yahoo Finance. Data ini tidak dijamin real-time."
 )
 
 
 st.subheader("3 · Analisis Teknikal")
 
-if snap["frames"]:
+if frames:
     symbol = st.selectbox(
         "Pilih grafik aset",
-        list(snap["frames"]),
+        list(frames),
     )
 
-    frame = snap["frames"].get(symbol)
+    frame = frames.get(symbol)
 
     if frame is not None and not frame.empty:
         fig = go.Figure()
@@ -249,42 +408,48 @@ if snap["frames"]:
         )
 
         fig.update_layout(
-            height=520,
+            height=480,
             xaxis_rangeslider_visible=False,
             margin=dict(l=10, r=10, t=30, b=10),
+            legend=dict(orientation="h"),
         )
 
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+        )
 
         latest = frame.iloc[-1]
 
-        if pd.notna(latest.volume_ratio):
-            st.write(
-                f"RSI(14): **{latest.rsi14:.1f}** · "
-                f"ATR(14): **{latest.atr_pct:.2f}%** · "
-                f"Rasio Volume: **{latest.volume_ratio:.2f}**"
-            )
-        else:
-            st.write(
-                f"RSI(14): **{latest.rsi14:.1f}** · "
-                f"ATR(14): **{latest.atr_pct:.2f}%**"
-            )
+        st.caption(
+            "Candle terakhir pada grafik ditutup (WITA): "
+            + wita_text(latest["candle_close_time"])
+        )
+else:
+    st.info(
+        "Grafik belum tersedia karena data belum lolos validasi."
+    )
 
 
-st.subheader("4 · Peringatan & Kontrol Risiko")
+st.subheader("4 · Peringatan dan Kontrol Risiko")
 
 alerts = []
 
-for r in snap["rows"]:
-    if r.get("Status") != "OK":
+for symbol, result in market_results:
+    status = result.get("status")
+
+    if status != "OK":
         alerts.append(
-            f"{r['Pasar']}: {r.get('Status')} — {r.get('Alasan')}"
+            f"{symbol}: "
+            f"{STATUS_LABELS.get(status, status)} — "
+            f"{result.get('reason', 'Data tidak valid')}"
         )
 
-    elif r.get("Risiko") == "HIGH":
+    elif result.get("risk") == "TINGGI":
         alerts.append(
-            f"{r['Pasar']}: RISIKO TINGGI — "
-            f"{r.get('Arah')}; {r.get('Alasan')}"
+            f"{symbol}: RISIKO TINGGI — "
+            f"{result.get('bias')}; "
+            + "; ".join(result.get("reasons", []))
         )
 
 if alerts:
@@ -292,37 +457,43 @@ if alerts:
         st.error(alert)
 else:
     st.success(
-        "Tidak ada peringatan risiko tinggi atau data tidak valid "
-        "pada pembaruan terakhir. Ini bukan rekomendasi trading."
+        "Tidak ada peringatan risiko tinggi pada data yang lolos validasi. "
+        "Ini bukan konfirmasi bahwa kondisi pasar aman."
     )
+
 
 if st.button("Kirim peringatan ke Telegram"):
     if alerts:
-        ok, msg = send_telegram(
-            "TEWS ALERT\n" + "\n".join(alerts)
+        ok, message = send_telegram(
+            "TEWS - PERINGATAN PASAR\n"
+            + "\n".join(alerts)
         )
 
         if ok:
-            st.success(msg)
+            st.success(message)
         else:
-            st.warning(msg)
+            st.warning(message)
     else:
         st.info("Tidak ada peringatan untuk dikirim.")
 
 
-with st.expander("5 · Validasi, Batasan & Pengembangan Berikutnya"):
+with st.expander("5 · Validasi dan batasan sistem"):
     st.markdown("""
-- Candle kripto ditolak sebagai data kedaluwarsa jika candle terakhir melewati batas usia yang ditentukan.
-- Data pasar kripto menggunakan endpoint publik OKX SWAP.
-- Data makro diperiksa berdasarkan nilai kosong dan usia data.
-- Yahoo Finance merupakan sumber praktis, bukan feed institusional real-time.
-- Funding Rate dan Open Interest menggunakan data terbaik yang tersedia. Data kosong tidak dibuat-buat.
-- CVD, liquidation heatmap, cakupan seluruh exchange, kalender ekonomi, dan klasifikasi berita terverifikasi belum diterapkan.
-- Skor saat ini merupakan penilaian berbasis aturan, bukan model prediksi yang telah divalidasi secara statistik.
-- Tidak ada eksekusi order, akses akun, API secret, leverage, atau perhitungan ukuran posisi.
+- Data kripto berasal dari OKX Public SWAP API.
+- Analisis hanya menggunakan candle yang sudah ditutup.
+- Usia data dihitung dari waktu penutupan candle terakhir.
+- RSI, EMA, ATR, dan rasio volume dihitung dari data candle tertutup.
+- Funding Rate dan Open Interest ditampilkan sebagai konteks tambahan.
+- Perubahan historis Open Interest belum dianalisis.
+- CVD, liquidation heatmap, order book imbalance, dan kalender ekonomi belum tersedia.
+- Label PANTAU BULLISH dan PANTAU BEARISH bukan sinyal entry otomatis.
+- Ambang risiko ATR masih berupa aturan awal dan belum dikalibrasi dengan backtest.
+- Data makro Yahoo Finance dapat tertunda.
+- Tidak ada order otomatis, pengelolaan posisi, atau akses saldo exchange.
+- Semua hasil perlu diverifikasi sebelum digunakan untuk keputusan trading.
 """)
 
 st.caption(
-    "TEWS v0.4 · Data publik OKX · Pembaruan otomatis · "
-    "Hanya pemantauan · Untuk riset dan kesadaran risiko."
+    "TEWS v0.5 · OKX Public Data · Pembaruan otomatis · "
+    "Zona waktu WITA · Hanya pemantauan"
 )
