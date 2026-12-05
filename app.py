@@ -17,17 +17,20 @@ from tews.alerts import send_telegram
 load_dotenv()
 
 st.set_page_config(
-    page_title="TEWS | Trading Early Warning System",
+    page_title="TEWS | Sistem Peringatan Dini Trading",
     page_icon="📡",
     layout="wide",
 )
 
 st.title("Trading Early Warning System")
-st.caption("Multi-market monitor · OKX Crypto + Gold + Forex · 1H · Read-only")
+st.caption(
+    "Pemantauan multi-pasar · Kripto OKX + Emas + Forex · "
+    "Timeframe 1 Jam · Hanya Pemantauan"
+)
 
 st.warning(
-    "Informational monitoring only. No orders are placed "
-    "and no exchange trading permissions are used."
+    "Hanya untuk pemantauan informasi. Tidak ada order yang dibuat "
+    "dan tidak menggunakan izin trading akun exchange."
 )
 
 
@@ -37,41 +40,48 @@ def cached_macro():
 
 
 with st.sidebar:
-    st.header("Control Panel")
+    st.header("Panel Kontrol")
 
     selected = st.multiselect(
-        "Crypto watchlist",
+        "Daftar pantauan kripto",
         list(WATCHLIST),
         default=list(WATCHLIST),
+        format_func=lambda x: x,
     )
 
-    auto_refresh = st.toggle("Auto-refresh", value=True)
+    auto_refresh = st.toggle(
+        "Penyegaran otomatis",
+        value=True,
+    )
 
     refresh_seconds = st.select_slider(
-        "Refresh interval",
+        "Interval penyegaran",
         options=[30, 60, 120, 300],
         value=60,
-        format_func=lambda x: f"{x} seconds",
+        format_func=lambda x: f"{x} detik",
     )
 
     refresh = st.button(
-        "Refresh now",
+        "Perbarui sekarang",
         type="primary",
         use_container_width=True,
     )
 
     st.caption(
-        "Crypto snapshots refresh automatically. "
-        "Macro proxies are cached for 15 minutes. "
-        "This is polling, not tick-by-tick streaming."
+        "Data kripto diperbarui otomatis. "
+        "Data makro disimpan dalam cache selama 15 menit. "
+        "Pembaruan menggunakan polling, bukan streaming langsung."
     )
 
     st.divider()
-    st.subheader("Data policy")
-    st.write("Crypto: OKX public SWAP market endpoints")
-    st.write("Macro: Yahoo Finance chart data")
-    st.write("Trading: disabled")
+    st.subheader("Sumber Data")
+    st.write("Kripto: OKX Public SWAP API")
+    st.write("Makro: Yahoo Finance")
+    st.write("Eksekusi trading: Dinonaktifkan")
 
+
+if refresh:
+    cached_macro.clear()
 
 if auto_refresh:
     st_autorefresh(
@@ -95,16 +105,16 @@ for symbol in selected:
         frames[symbol] = result.get("indicators")
 
         rows.append({
-            "Market": symbol,
+            "Pasar": symbol,
             "Status": result.get("status"),
-            "Bias": result.get("bias", "—"),
-            "Risk": result.get("risk", "—"),
-            "Price": result.get("price"),
+            "Arah": result.get("bias", "—"),
+            "Risiko": result.get("risk", "—"),
+            "Harga": result.get("price"),
             "RSI": result.get("rsi14"),
             "ATR %": result.get("atr_pct"),
             "Funding": result.get("funding_rate"),
-            "OI": result.get("open_interest"),
-            "Reason": result.get(
+            "Open Interest": result.get("open_interest"),
+            "Alasan": result.get(
                 "reason",
                 "; ".join(result.get("reasons", [])),
             ),
@@ -114,11 +124,11 @@ for symbol in selected:
         errors.append(f"{symbol}: {exc}")
 
         rows.append({
-            "Market": symbol,
-            "Status": "DATA UNAVAILABLE",
-            "Bias": "—",
-            "Risk": "UNKNOWN",
-            "Reason": str(exc)[:150],
+            "Pasar": symbol,
+            "Status": "DATA TIDAK TERSEDIA",
+            "Arah": "—",
+            "Risiko": "TIDAK DIKETAHUI",
+            "Alasan": str(exc)[:150],
         })
 
 
@@ -135,10 +145,11 @@ st.session_state.snapshot = {
 snap = st.session_state.snapshot
 
 st.caption(
-    f"Last refresh: {snap['time'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
+    "Pembaruan terakhir: "
+    f"{snap['time'].strftime('%d-%m-%Y %H:%M:%S UTC')}"
 )
 
-st.subheader("1 · Crypto market status")
+st.subheader("1 · Kondisi Pasar Kripto")
 
 if snap["rows"]:
     table = pd.DataFrame(snap["rows"])
@@ -148,12 +159,13 @@ if snap["rows"]:
         hide_index=True,
     )
 else:
-    st.info("Select at least one crypto market in the sidebar.")
+    st.info("Pilih minimal satu aset kripto di panel kontrol.")
 
 
-st.subheader("2 · Global macro monitor")
+st.subheader("2 · Pemantauan Makro Global")
 
 macro_rows = []
+
 max_macro_age = int(
     os.getenv("MAX_MACRO_DATA_AGE_HOURS", "30")
 )
@@ -173,15 +185,15 @@ for name, item in snap["macro"].items():
     )
 
     macro_rows.append({
-        "Instrument": name,
-        "Latest": item.get("value"),
-        "Timestamp UTC": (
-            ts.strftime("%Y-%m-%d %H:%M") if ts else "—"
+        "Instrumen": name,
+        "Harga Terakhir": item.get("value"),
+        "Waktu UTC": (
+            ts.strftime("%d-%m-%Y %H:%M") if ts else "—"
         ),
-        "Age (hours)": (
+        "Usia Data (jam)": (
             round(age_h, 1) if age_h is not None else None
         ),
-        "Validation": "OK" if valid else "STALE / UNAVAILABLE",
+        "Validasi": "OK" if valid else "KEDALUWARSA / TIDAK TERSEDIA",
     })
 
 st.dataframe(
@@ -191,16 +203,16 @@ st.dataframe(
 )
 
 st.caption(
-    "Macro symbols are market proxies, not all spot instruments. "
-    "Yahoo Finance availability and timestamps can be delayed or incomplete."
+    "Instrumen makro merupakan proksi pasar, bukan semuanya harga spot. "
+    "Data Yahoo Finance dapat mengalami keterlambatan atau tidak lengkap."
 )
 
 
-st.subheader("3 · Technical detail")
+st.subheader("3 · Analisis Teknikal")
 
 if snap["frames"]:
     symbol = st.selectbox(
-        "Select chart",
+        "Pilih grafik aset",
         list(snap["frames"]),
     )
 
@@ -216,7 +228,7 @@ if snap["frames"]:
                 high=frame.high,
                 low=frame.low,
                 close=frame.close,
-                name="Price",
+                name="Harga",
             )
         )
 
@@ -250,7 +262,7 @@ if snap["frames"]:
             st.write(
                 f"RSI(14): **{latest.rsi14:.1f}** · "
                 f"ATR(14): **{latest.atr_pct:.2f}%** · "
-                f"Volume ratio: **{latest.volume_ratio:.2f}**"
+                f"Rasio Volume: **{latest.volume_ratio:.2f}**"
             )
         else:
             st.write(
@@ -259,20 +271,20 @@ if snap["frames"]:
             )
 
 
-st.subheader("4 · Alerts & risk controls")
+st.subheader("4 · Peringatan & Kontrol Risiko")
 
 alerts = []
 
 for r in snap["rows"]:
     if r.get("Status") != "OK":
         alerts.append(
-            f"{r['Market']}: {r.get('Status')} — {r.get('Reason')}"
+            f"{r['Pasar']}: {r.get('Status')} — {r.get('Alasan')}"
         )
 
-    elif r.get("Risk") == "HIGH":
+    elif r.get("Risiko") == "HIGH":
         alerts.append(
-            f"{r['Market']}: HIGH RISK — "
-            f"{r.get('Bias')}; {r.get('Reason')}"
+            f"{r['Pasar']}: RISIKO TINGGI — "
+            f"{r.get('Arah')}; {r.get('Alasan')}"
         )
 
 if alerts:
@@ -280,11 +292,11 @@ if alerts:
         st.error(alert)
 else:
     st.success(
-        "No high-risk or invalid-data alert in the latest snapshot. "
-        "This is not a trade recommendation."
+        "Tidak ada peringatan risiko tinggi atau data tidak valid "
+        "pada pembaruan terakhir. Ini bukan rekomendasi trading."
     )
 
-if st.button("Send current alerts to Telegram"):
+if st.button("Kirim peringatan ke Telegram"):
     if alerts:
         ok, msg = send_telegram(
             "TEWS ALERT\n" + "\n".join(alerts)
@@ -295,21 +307,22 @@ if st.button("Send current alerts to Telegram"):
         else:
             st.warning(msg)
     else:
-        st.info("No alerts to send.")
+        st.info("Tidak ada peringatan untuk dikirim.")
 
 
-with st.expander("5 · Validation, limitations & next development"):
+with st.expander("5 · Validasi, Batasan & Pengembangan Berikutnya"):
     st.markdown("""
-- Crypto candles are rejected as stale when the latest candle exceeds the configured age threshold.
-- Crypto market data uses OKX public SWAP endpoints.
-- Macro data is checked for missing values and age; Yahoo Finance is a convenience source, not an institutional real-time feed.
-- Funding and open interest are best-effort fields. Missing values remain blank; they are never fabricated.
-- CVD, liquidation heatmap, exchange-wide breadth, economic calendar and verified news classification are not yet implemented.
-- The current score is a transparent heuristic, not a statistically validated prediction model.
-- No order placement, account access, API secret, leverage or position sizing is implemented.
+- Candle kripto ditolak sebagai data kedaluwarsa jika candle terakhir melewati batas usia yang ditentukan.
+- Data pasar kripto menggunakan endpoint publik OKX SWAP.
+- Data makro diperiksa berdasarkan nilai kosong dan usia data.
+- Yahoo Finance merupakan sumber praktis, bukan feed institusional real-time.
+- Funding Rate dan Open Interest menggunakan data terbaik yang tersedia. Data kosong tidak dibuat-buat.
+- CVD, liquidation heatmap, cakupan seluruh exchange, kalender ekonomi, dan klasifikasi berita terverifikasi belum diterapkan.
+- Skor saat ini merupakan penilaian berbasis aturan, bukan model prediksi yang telah divalidasi secara statistik.
+- Tidak ada eksekusi order, akses akun, API secret, leverage, atau perhitungan ukuran posisi.
 """)
 
 st.caption(
-    "TEWS v0.3 · OKX public data · Auto-refresh polling · "
-    "Read-only · For research and risk awareness, not financial advice."
+    "TEWS v0.4 · Data publik OKX · Pembaruan otomatis · "
+    "Hanya pemantauan · Untuk riset dan kesadaran risiko."
 )
