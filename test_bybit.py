@@ -1,95 +1,51 @@
-
+"""Standalone diagnostic page for public OKX endpoints (legacy filename)."""
 import streamlit as st
 import requests
 
 st.set_page_config(page_title="TEWS - OKX API Test", layout="wide")
-st.title("TEWS - OKX Perpetual API Diagnostic")
+st.title("TEWS — Diagnostik API Publik OKX")
+st.caption("Tes ini hanya memeriksa keterjangkauan endpoint publik; tidak memakai API key.")
 
 BASE_URL = "https://www.okx.com"
 INST_ID = "BTC-USDT-SWAP"
-
-tests = [
-    {
-        "name": "1. Ticker / Harga BTC",
-        "path": "/api/v5/market/ticker",
-        "params": {"instId": INST_ID},
-    },
-    {
-        "name": "2. Open Interest (OI)",
-        "path": "/api/v5/public/open-interest",
-        "params": {"instType": "SWAP", "instId": INST_ID},
-    },
-    {
-        "name": "3. Funding Rate",
-        "path": "/api/v5/public/funding-rate",
-        "params": {"instId": INST_ID},
-    },
-    {
-        "name": "4. Candlestick 1 Jam (OHLCV)",
-        "path": "/api/v5/market/candles",
-        "params": {"instId": INST_ID, "bar": "1H", "limit": "5"},
-    },
+TESTS = [
+    ("Ticker / Harga BTC", "/api/v5/market/ticker", {"instId": INST_ID}),
+    ("Open Interest", "/api/v5/public/open-interest", {"instType": "SWAP", "instId": INST_ID}),
+    ("Funding Rate", "/api/v5/public/funding-rate", {"instId": INST_ID}),
+    ("Candlestick H1", "/api/v5/market/candles", {"instId": INST_ID, "bar": "1H", "limit": "5"}),
+    ("Candlestick Daily UTC", "/api/v5/market/candles", {"instId": INST_ID, "bar": "1Dutc", "limit": "5"}),
+    ("Candlestick Weekly UTC", "/api/v5/market/candles", {"instId": INST_ID, "bar": "1Wutc", "limit": "5"}),
 ]
 
 session = requests.Session()
 session.headers.update({"User-Agent": "TEWS-OKX-Diagnostic/1.0"})
-
 results = []
-
-for test in tests:
+for name, path, params in TESTS:
     st.divider()
-    st.subheader(test["name"])
-
+    st.subheader(name)
     try:
-        response = session.get(
-            BASE_URL + test["path"],
-            params=test["params"],
-            timeout=20,
-        )
-
-        st.write("HTTP Status:", response.status_code)
-
+        response = session.get(BASE_URL + path, params=params, timeout=(5, 20))
         try:
-            data = response.json()
+            payload = response.json()
         except ValueError:
-            st.error("Respons bukan JSON.")
-            st.code(response.text[:1000])
-            results.append((test["name"], False))
-            continue
-
-        api_ok = (
-            response.status_code == 200
-            and str(data.get("code")) == "0"
-        )
-
-        if api_ok:
+            payload = None
+        ok = response.status_code == 200 and isinstance(payload, dict) and str(payload.get("code")) == "0"
+        st.write("HTTP Status:", response.status_code)
+        if ok:
             st.success("BERHASIL")
-            results.append((test["name"], True))
         else:
-            st.error("GAGAL - API mengembalikan error.")
-            results.append((test["name"], False))
-
-        st.json(data)
-
-    except requests.RequestException as error:
-        st.error(f"Koneksi gagal: {error}")
-        results.append((test["name"], False))
+            st.error("GAGAL")
+        if payload is not None:
+            st.json(payload)
+        else:
+            st.code(response.text[:1000])
+        results.append((name, ok))
+    except requests.RequestException as exc:
+        st.error(f"Koneksi gagal: {str(exc)[:180]}")
+        results.append((name, False))
 
 st.divider()
-st.subheader("Ringkasan hasil tes")
-
-passed = sum(1 for _, ok in results if ok)
-total = len(results)
-
-st.metric("Endpoint berhasil", f"{passed}/{total}")
-
+passed = sum(ok for _, ok in results)
+st.metric("Endpoint berhasil", f"{passed}/{len(results)}")
 for name, ok in results:
-    if ok:
-        st.write(f"BERHASIL — {name}")
-    else:
-        st.write(f"GAGAL — {name}")
-
-if passed == total:
-    st.success("Semua endpoint OKX berhasil diakses dari Streamlit Cloud.")
-else:
-    st.warning("Ada endpoint yang belum berhasil. Periksa detail respons di atas.")
+    st.write(("BERHASIL — " if ok else "GAGAL — ") + name)
