@@ -7,16 +7,18 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from dotenv import load_dotenv
 from streamlit_autorefresh import st_autorefresh
+from dotenv import load_dotenv
 
-from tews.providers import WATCHLIST, fetch_crypto, fetch_macro
-from tews.analysis import assess_market
 from tews.alerts import send_telegram
+from tews.analysis import assess_market
+from tews.providers import WATCHLIST, fetch_derivatives, fetch_macro, fetch_ohlcv
+from tews.regime import combine_daily_weekly
 
 load_dotenv()
 
 WITA = ZoneInfo("Asia/Makassar")
+APP_VERSION = "1.0.0"
 
 st.set_page_config(
     page_title="TEWS | Sistem Peringatan Dini Trading",
@@ -32,238 +34,217 @@ STATUS_LABELS = {
     "WAKTU_DATA_TIDAK_VALID": "WAKTU DATA TIDAK VALID",
     "ERROR": "GAGAL MENGAMBIL DATA",
 }
+REGIME_LABELS = {
+    "EXPANSION": "EKSPANSI",
+    "CONTRACTION": "KONTRAKSI",
+    "ACCUMULATION_CANDIDATE": "KANDIDAT AKUMULASI",
+    "DISTRIBUTION_CANDIDATE": "KANDIDAT DISTRIBUSI",
+    "BULLISH_TREND": "TREN BULLISH",
+    "BEARISH_TREND": "TREN BEARISH",
+    "RANGE / TRANSISI": "RANGE / TRANSISI",
+    "BELUM_DIKETAHUI": "BELUM DIKETAHUI",
+}
 
 
-def number_text(value, digits=2):
-    if value is None or pd.isna(value):
+@st.cache_data(ttl=20, show_spinner=False)
+def cached_ohlcv(symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
+    return fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def cached_derivatives(symbol: str) -> dict:
+    return fetch_derivatives(symbol)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def cached_macro() -> dict:
+    return fetch_macro()
+
+
+def int_env(key: str, default: int, minimum: int, maximum: int) -> int:
+    """Read numeric settings safely; invalid environment values fall back."""
+    try:
+        value = int(os.getenv(key, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return min(max(value, minimum), maximum)
+
+
+def secret_value(key: str) -> str:
+    """Read local environment or Streamlit Community Cloud Secrets."""
+    value = os.getenv(key, "").strip()
+    if value:
+        return value
+    try:
+        value = str(st.secrets.get(key, "")).strip()
+    except Exception:
+        value = ""
+    return value
+
+
+def number_text(value, digits: int = 2) -> str:
+    if value is None:
         return "—"
-    return f"{float(value):,.{digits}f}"
+    try:
+        if pd.isna(value):
+            return "—"
+        return f"{float(value):,.{digits}f}"
+    except (TypeError, ValueError):
+        return "—"
 
 
-def funding_text(value):
+def funding_text(value) -> str:
     if value is None or pd.isna(value):
         return "—"
     return f"{float(value) * 100:.4f}%"
 
 
-def oi_text(value):
+def oi_text(value) -> str:
     if value is None or pd.isna(value):
         return "—"
     return f"${float(value):,.0f}"
 
 
-def wita_text(value):
-    """Format waktu menjadi WITA. Timestamp tanpa zona dianggap UTC."""
+def wita_text(value) -> str:
     if value is None:
         return "—"
-
     try:
         ts = pd.Timestamp(value)
     except (TypeError, ValueError, OverflowError):
         return "—"
-
     if pd.isna(ts):
         return "—"
-
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
-
     return ts.tz_convert(WITA).strftime("%d-%m-%Y %H:%M:%S")
 
 
-def _has_time_value(value):
-    if value is None:
-        return False
-    try:
-        return not bool(pd.isna(value))
-    except (TypeError, ValueError):
-        return False
-
-
-def get_candle_close_time(data):
-    """Ambil waktu tutup candle dengan fallback untuk candle 1 jam.
-
-    Prioritas:
-    1. last_candle_close_time dari hasil assess_market.
-    2. candle_close_time dari baris terakhir DataFrame.
-    3. timestamp pembukaan candle + 1 jam.
-
-    Fallback nomor 3 mengasumsikan timestamp adalah waktu pembukaan candle UTC
-    dan timeframe yang dipakai TEWS adalah 1h.
-    """
-    latest = None
-
-    if isinstance(data, dict):
-        direct_time = data.get("last_candle_close_time")
-        if _has_time_value(direct_time):
-            return direct_time
-
-        frame = data.get("indicators")
-        if isinstance(frame, pd.DataFrame) and not frame.empty:
-            latest = frame.iloc[-1]
-
-    elif isinstance(data, pd.DataFrame):
-        if not data.empty:
-            latest = data.iloc[-1]
-
-    elif isinstance(data, pd.Series):
-        latest = data
-
-    if latest is None:
+def age_hours(timestamp) -> float | None:
+    if timestamp is None:
         return None
-
-    close_time = latest.get("candle_close_time")
-    if _has_time_value(close_time):
-        return close_time
-
-    open_time = latest.get("timestamp")
-    if not _has_time_value(open_time):
+    ts = pd.to_datetime(timestamp, utc=True, errors="coerce")
+    if pd.isna(ts):
         return None
+    return (pd.Timestamp.now(tz="UTC") - ts).total_seconds() / 3600
 
-    parsed_open_time = pd.to_datetime(open_time, utc=True, errors="coerce")
-    if pd.isna(parsed_open_time):
-        return None
 
-    return parsed_open_time + pd.Timedelta(hours=1)
+def regime_text(obj: dict, key: str = "regime") -> str:
+    value = obj.get(key, "BELUM_DIKETAHUI") if isinstance(obj, dict) else "BELUM_DIKETAHUI"
+    return REGIME_LABELS.get(value, value)
+
+
+def get_candle_close_time(result: dict):
+    direct = result.get("last_candle_close_time")
+    if direct is not None and not pd.isna(direct):
+        return direct
+    frame = result.get("indicators")
+    if isinstance(frame, pd.DataFrame) and not frame.empty:
+        return frame.iloc[-1].get("candle_close_time")
+    return None
 
 
 st.title("Trading Early Warning System")
-
 st.caption(
     "Pemantauan multi-pasar · OKX Perpetual · Emas · Forex · "
-    "Timeframe utama 1 jam · Zona waktu WITA"
+    "Analisis H1 + Daily + Weekly · Zona waktu WITA"
 )
-
 st.warning(
-    "TEWS hanya untuk pemantauan dan analisis. "
-    "Tidak melakukan transaksi otomatis dan bukan jaminan profit."
+    "TEWS adalah alat pemantauan dan penyaring setup, bukan penasihat investasi "
+    "atau mesin eksekusi. Tidak ada order otomatis."
 )
-
-
-@st.cache_data(ttl=900, show_spinner=False)
-def cached_macro():
-    return fetch_macro()
-
 
 with st.sidebar:
     st.header("Panel Kontrol")
-
     selected = st.multiselect(
         "Aset kripto yang dipantau",
         list(WATCHLIST),
         default=list(WATCHLIST),
     )
-
-    auto_refresh = st.toggle(
-        "Penyegaran otomatis",
-        value=True,
-    )
-
+    auto_refresh = st.toggle("Penyegaran otomatis", value=True)
     refresh_seconds = st.select_slider(
         "Interval penyegaran",
         options=[30, 60, 120, 300],
         value=60,
-        format_func=lambda x: f"{x} detik",
+        format_func=lambda value: f"{value} detik",
     )
-
-    refresh = st.button(
-        "Perbarui sekarang",
-        type="primary",
-        use_container_width=True,
-    )
-
+    refresh = st.button("Perbarui sekarang", type="primary", use_container_width=True)
     st.caption(
-        "Data kripto diambil ulang setiap aplikasi dijalankan. "
-        "Data makro disimpan sementara selama 15 menit, "
-        "kecuali saat tombol Perbarui sekarang ditekan."
+        "Cache H1/Daily/Weekly berlaku 20 detik, derivatives 30 detik, "
+        "dan data makro 15 menit. Tombol manual menghapus cache."
     )
-
     st.divider()
     st.subheader("Sumber Data")
     st.write("Kripto: OKX Public SWAP API")
-    st.write("Makro: Yahoo Finance")
+    st.write("Makro: Yahoo Finance (proksi, dapat tertunda)")
     st.write("Eksekusi order: Nonaktif")
 
-
 if refresh:
-    cached_macro.clear()
-
+    st.cache_data.clear()
 if auto_refresh:
-    st_autorefresh(
-        interval=refresh_seconds * 1000,
-        key="tews_auto_refresh",
-    )
+    st_autorefresh(interval=refresh_seconds * 1000, key="tews_auto_refresh_v1")
 
+max_h1_age = int_env("MAX_CRYPTO_DATA_AGE_MINUTES", 90, 15, 360)
+max_macro_age = int_env("MAX_MACRO_DATA_AGE_HOURS", 30, 1, 168)
+market_results: list[tuple[str, dict]] = []
+regime_results: list[tuple[str, dict]] = []
+frames: dict[str, pd.DataFrame] = {}
+summary_rows: list[dict] = []
+alerts: list[str] = []
 
-max_age = int(os.getenv("MAX_CRYPTO_DATA_AGE_MINUTES", "90"))
-
-rows = []
-market_results = []
-frames = {}
-errors = []
-
-with st.spinner("Mengambil dan memvalidasi data pasar..."):
+with st.spinner("Mengambil dan memvalidasi data pasar H1, Daily, dan Weekly..."):
     for symbol in selected:
         try:
-            df, derivatives = fetch_crypto(
-                symbol,
-                timeframe="1h",
-                limit=250,
-            )
-
-            result = assess_market(
-                df,
-                derivatives,
-                max_age_minutes=max_age,
-            )
-
-            market_results.append((symbol, result))
-
-            if result.get("status") == "OK":
-                indicators = result.get("indicators")
-                if isinstance(indicators, pd.DataFrame) and not indicators.empty:
-                    frames[symbol] = indicators
-
-            rows.append({
-                "Pasar": symbol,
-                "Status": STATUS_LABELS.get(
-                    result.get("status"),
-                    result.get("status", "TIDAK DIKETAHUI"),
-                ),
-                "Arah": result.get("bias", "—"),
-                "Risiko": result.get("risk", "—"),
-                "Harga": result.get("price"),
-                "RSI": result.get("rsi14"),
-                "ATR %": result.get("atr_pct"),
-                "Funding Rate": result.get("funding_rate"),
-                "Open Interest USD": result.get("open_interest"),
-                "Usia Data (menit)": result.get("age_min"),
-                "Waktu Candle Tutup WITA": wita_text(
-                    get_candle_close_time(result)
-                ),
-                "Alasan": "; ".join(result.get("reasons", []))
-                or result.get("reason", "—"),
-            })
-
+            h1 = cached_ohlcv(symbol, "1h", 250)
+            derivatives = cached_derivatives(symbol)
+            h1_result = assess_market(h1, derivatives, max_age_minutes=max_h1_age)
         except Exception as exc:
-            message = str(exc)[:180]
-            errors.append(f"{symbol}: {message}")
+            h1 = pd.DataFrame()
+            derivatives = {"warnings": []}
+            h1_result = {"status": "ERROR", "reason": str(exc)[:180]}
 
-            result = {
-                "status": "ERROR",
-                "reason": message,
-            }
+        if h1_result.get("status") == "OK":
+            indicators = h1_result.get("indicators")
+            if isinstance(indicators, pd.DataFrame) and not indicators.empty:
+                frames[symbol] = indicators
 
-            market_results.append((symbol, result))
+        daily_frame = pd.DataFrame()
+        weekly_frame = pd.DataFrame()
+        regime_fetch_error = None
+        try:
+            # OKX supports 1Dutc/1Wutc candles; 260 rows allow EMA200 warm-up.
+            daily_frame = cached_ohlcv(symbol, "1d", 260)
+            weekly_frame = cached_ohlcv(symbol, "1w", 260)
+        except Exception as exc:
+            regime_fetch_error = str(exc)[:180]
 
-            rows.append({
-                "Pasar": symbol,
-                "Status": "GAGAL MENGAMBIL DATA",
-                "Arah": "—",
-                "Risiko": "TIDAK DIKETAHUI",
-                "Alasan": message,
-            })
+        combined = combine_daily_weekly(
+            daily_frame,
+            weekly_frame,
+            intraday_risk=h1_result.get("risk") if h1_result.get("status") == "OK" else "UNKNOWN",
+        )
+        if regime_fetch_error:
+            combined["fetch_error"] = regime_fetch_error
+            combined["signal"] = "WAIT"
+            combined["status"] = "DATA_TIDAK_SIAP"
+            combined["reasons"] = ["Gagal mengambil candle Daily/Weekly: " + regime_fetch_error]
 
+        market_results.append((symbol, h1_result))
+        regime_results.append((symbol, combined))
+
+        daily = combined.get("daily", {})
+        weekly = combined.get("weekly", {})
+        summary_rows.append({
+            "Aset": symbol,
+            "Data H1": STATUS_LABELS.get(h1_result.get("status"), h1_result.get("status", "UNKNOWN")),
+            "Arah H1": h1_result.get("bias", "—"),
+            "Risiko H1": h1_result.get("risk", "—"),
+            "Regime Daily": regime_text(daily),
+            "Trend Daily": daily.get("trend", "—"),
+            "Regime Weekly": regime_text(weekly),
+            "Trend Weekly": weekly.get("trend", "—"),
+            "Setup": combined.get("signal", "WAIT"),
+            "Harga H1": h1_result.get("price"),
+        })
 
 try:
     macro = cached_macro()
@@ -271,308 +252,177 @@ except Exception as exc:
     macro = {}
     st.error(f"Gagal mengambil data makro: {str(exc)[:180]}")
 
-
 snapshot_time = datetime.now(WITA)
+st.caption("Pembaruan dashboard (WITA): **" + snapshot_time.strftime("%d-%m-%Y %H:%M:%S") + "**")
 
-st.caption(
-    "Pembaruan dashboard terakhir (WITA): "
-    f"**{snapshot_time.strftime('%d-%m-%Y %H:%M:%S')}**"
-)
-
-st.subheader("1 · Kondisi Pasar Kripto")
-
-if refresh:
-    st.success("Permintaan pembaruan manual telah dijalankan.")
-
-if not market_results:
+st.subheader("1 · Ringkasan Multi-Timeframe")
+if not selected:
     st.info("Pilih minimal satu aset kripto di Panel Kontrol.")
+elif summary_rows:
+    st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
-for symbol, result in market_results:
+for (symbol, h1_result), (_, combined) in zip(market_results, regime_results):
     with st.container(border=True):
         st.markdown(f"### {symbol}")
-
-        status = result.get("status")
-        st.write(
-            f"**Status data:** "
-            f"{STATUS_LABELS.get(status, status or 'TIDAK DIKETAHUI')}"
-        )
-
+        status = h1_result.get("status")
+        st.write("**Status H1:** " + STATUS_LABELS.get(status, status or "TIDAK DIKETAHUI"))
         if status != "OK":
-            st.warning(
-                result.get("reason", "Data belum dapat divalidasi.")
-            )
-            continue
+            st.warning(h1_result.get("reason", "Data H1 belum dapat divalidasi."))
+        else:
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("Harga terakhir", number_text(h1_result.get("price"), 2))
+                st.metric("Arah H1", h1_result.get("bias", "—"))
+            with col2:
+                st.metric("RSI (14)", number_text(h1_result.get("rsi14"), 1))
+                st.metric("ATR (%) H1", number_text(h1_result.get("atr_pct"), 2))
+            with col3:
+                st.metric("Risiko H1", h1_result.get("risk", "—"))
+                st.metric("Rasio volume", number_text(h1_result.get("volume_ratio"), 2))
 
-        col1, col2 = st.columns(2)
+            col4, col5 = st.columns(2)
+            with col4:
+                st.write("**Funding Rate:** " + funding_text(h1_result.get("funding_rate")))
+                st.caption("Waktu funding: " + wita_text(h1_result.get("funding_timestamp")))
+            with col5:
+                st.write("**Open Interest:** " + oi_text(h1_result.get("open_interest")))
+                st.caption("Waktu OI: " + wita_text(h1_result.get("open_interest_timestamp")))
+            st.caption("Candle H1 ditutup (WITA): " + wita_text(get_candle_close_time(h1_result)))
+            st.caption("Usia candle H1: " + number_text(h1_result.get("age_min"), 1) + " menit")
 
-        with col1:
-            st.metric(
-                "Harga terakhir",
-                number_text(result.get("price"), 2),
-            )
+        st.divider()
+        st.markdown("**Market Regime — Weekly sebagai arah utama, Daily sebagai timing**")
+        daily = combined.get("daily", {})
+        weekly = combined.get("weekly", {})
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.metric("Regime Weekly", regime_text(weekly))
+            st.caption("Trend: " + weekly.get("trend", "UNKNOWN"))
+            st.caption("Status data: " + STATUS_LABELS.get(weekly.get("status"), weekly.get("status", "UNKNOWN")))
+        with c2:
+            st.metric("Regime Daily", regime_text(daily))
+            st.caption("Trend: " + daily.get("trend", "UNKNOWN"))
+            st.caption("Status data: " + STATUS_LABELS.get(daily.get("status"), daily.get("status", "UNKNOWN")))
+        with c3:
+            signal = combined.get("signal", "WAIT")
+            st.metric("Setup TEWS", signal)
+            st.caption("Bias: " + combined.get("bias", "—"))
+            st.caption("Status: " + combined.get("status", "—"))
 
-            st.metric(
-                "Arah pasar",
-                result.get("bias", "—"),
-            )
-
-            st.metric(
-                "RSI (14)",
-                number_text(result.get("rsi14"), 1),
-            )
-
-        with col2:
-            st.metric(
-                "Tingkat risiko",
-                result.get("risk", "—"),
-            )
-
-            st.metric(
-                "ATR (%)",
-                number_text(result.get("atr_pct"), 2),
-            )
-
-            st.metric(
-                "Rasio volume",
-                number_text(result.get("volume_ratio"), 2),
-            )
-
-        col3, col4 = st.columns(2)
-
-        with col3:
-            st.write(
-                "**Funding Rate:** "
-                + funding_text(result.get("funding_rate"))
-            )
-
-        with col4:
-            st.write(
-                "**Open Interest:** "
-                + oi_text(result.get("open_interest"))
-            )
-
-        st.caption(
-            "Candle terakhir ditutup (WITA): "
-            + wita_text(get_candle_close_time(result))
-        )
-
-        st.caption(
-            "Usia candle setelah penutupan: "
-            + number_text(result.get("age_min"), 1)
-            + " menit"
-        )
-
-        with st.expander("Alasan analisis"):
-            for reason in result.get("reasons", []):
-                st.write(f"• {reason}")
-
-            for warning in result.get("derivative_warnings", []):
+        with st.expander("Alasan analisis dan validasi"):
+            for reason in combined.get("reasons", []):
+                st.write("• " + reason)
+            for timeframe_name, timeframe_data in (("Daily", daily), ("Weekly", weekly)):
+                if timeframe_data.get("reasons"):
+                    st.markdown(f"**{timeframe_name}**")
+                    for reason in timeframe_data["reasons"]:
+                        st.write("• " + reason)
+            for warning in h1_result.get("derivative_warnings", []):
                 st.warning(warning)
 
+        if status != "OK":
+            alerts.append(f"{symbol}: H1 {status} — {h1_result.get('reason', 'Data tidak valid')}")
+        elif h1_result.get("risk") == "TINGGI":
+            alerts.append(f"{symbol}: RISIKO H1 TINGGI — {h1_result.get('bias')}")
+        if combined.get("signal") in {"BUY_SETUP", "SELL_SETUP"}:
+            alerts.append(f"{symbol}: {combined.get('signal')} | Weekly + Daily searah | Bias {combined.get('bias')}")
+        if combined.get("status") != "OK":
+            alerts.append(f"{symbol}: SETUP DIBLOKIR — data Daily/Weekly belum valid atau belum cukup.")
 
-with st.expander("Tabel lengkap seluruh aset"):
-    if rows:
-        st.dataframe(
-            pd.DataFrame(rows),
-            use_container_width=True,
-            hide_index=True,
-        )
-
+with st.expander("Tabel detail aset"):
+    if summary_rows:
+        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
 st.subheader("2 · Pemantauan Makro Global")
-
 macro_rows = []
-max_macro_age = int(os.getenv("MAX_MACRO_DATA_AGE_HOURS", "30"))
-
 for name, item in macro.items():
-    raw_timestamp = item.get("timestamp")
-
-    if raw_timestamp is not None:
-        ts_utc = pd.to_datetime(
-            raw_timestamp,
-            utc=True,
-            errors="coerce",
-        )
-    else:
-        ts_utc = pd.NaT
-
-    age_hours = (
-        (pd.Timestamp.now(tz="UTC") - ts_utc).total_seconds() / 3600
-        if not pd.isna(ts_utc)
-        else None
-    )
-
+    ts = item.get("timestamp")
+    age = age_hours(ts)
     value = item.get("value")
-    value_available = value is not None and not pd.isna(value)
-
-    valid = (
-        value_available
-        and age_hours is not None
-        and 0 <= age_hours <= max_macro_age
-    )
-
+    available = value is not None and pd.notna(value)
+    valid = available and age is not None and 0 <= age <= max_macro_age
     macro_rows.append({
         "Instrumen": name,
         "Harga Terakhir": value,
-        "Waktu Data WITA": wita_text(raw_timestamp),
-        "Usia Data (jam)": (
-            round(age_hours, 1)
-            if age_hours is not None else None
-        ),
+        "Waktu Data WITA": wita_text(ts),
+        "Usia Data (jam)": round(age, 1) if age is not None else None,
         "Validasi": "OK" if valid else "KEDALUWARSA / TIDAK TERSEDIA",
+        "Catatan": item.get("error") or ("Timestamp diasumsikan UTC" if item.get("timestamp_assumed_utc") else "—"),
     })
-
 if macro_rows:
-    st.dataframe(
-        pd.DataFrame(macro_rows),
-        use_container_width=True,
-        hide_index=True,
-    )
+    st.dataframe(pd.DataFrame(macro_rows), use_container_width=True, hide_index=True)
 else:
     st.warning("Data makro belum tersedia.")
-
 st.caption(
-    "Data Gold, EUR/USD, DXY, VIX, dan WTI merupakan proksi pasar "
-    "dari Yahoo Finance. Data ini tidak dijamin real-time."
+    "GC=F adalah proksi futures emas, bukan spot XAU/USD. DX-Y.NYB adalah proksi DXY. "
+    "Yahoo Finance dapat tertunda dan bukan feed institusional real-time."
 )
 
-
-st.subheader("3 · Analisis Teknikal")
-
+st.subheader("3 · Grafik Teknikal H1")
 if frames:
-    chart_symbol = st.selectbox(
-        "Pilih grafik aset",
-        list(frames),
+    chart_symbol = st.selectbox("Pilih grafik aset", list(frames))
+    frame = frames[chart_symbol]
+    fig = go.Figure()
+    fig.add_trace(go.Candlestick(
+        x=frame["timestamp"], open=frame["open"], high=frame["high"],
+        low=frame["low"], close=frame["close"], name="Harga H1",
+    ))
+    for column, label in (("ema20", "EMA 20"), ("ema50", "EMA 50")):
+        if column in frame:
+            fig.add_trace(go.Scatter(x=frame["timestamp"], y=frame[column], name=label))
+    fig.update_layout(
+        height=480,
+        xaxis_rangeslider_visible=False,
+        margin=dict(l=10, r=10, t=30, b=10),
+        legend=dict(orientation="h"),
     )
-
-    frame = frames.get(chart_symbol)
-
-    if isinstance(frame, pd.DataFrame) and not frame.empty:
-        required_columns = {"timestamp", "open", "high", "low", "close"}
-        missing_columns = required_columns.difference(frame.columns)
-
-        if missing_columns:
-            st.warning(
-                "Grafik tidak dapat ditampilkan. Kolom data tidak tersedia: "
-                + ", ".join(sorted(missing_columns))
-            )
-        else:
-            fig = go.Figure()
-
-            fig.add_trace(
-                go.Candlestick(
-                    x=frame["timestamp"],
-                    open=frame["open"],
-                    high=frame["high"],
-                    low=frame["low"],
-                    close=frame["close"],
-                    name="Harga",
-                )
-            )
-
-            if "ema20" in frame.columns:
-                fig.add_trace(
-                    go.Scatter(
-                        x=frame["timestamp"],
-                        y=frame["ema20"],
-                        name="EMA 20",
-                    )
-                )
-
-            if "ema50" in frame.columns:
-                fig.add_trace(
-                    go.Scatter(
-                        x=frame["timestamp"],
-                        y=frame["ema50"],
-                        name="EMA 50",
-                    )
-                )
-
-            fig.update_layout(
-                height=480,
-                xaxis_rangeslider_visible=False,
-                margin=dict(l=10, r=10, t=30, b=10),
-                legend=dict(orientation="h"),
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True,
-            )
-
-            st.caption(
-                "Candle terakhir pada grafik ditutup (WITA): "
-                + wita_text(get_candle_close_time(frame))
-            )
+    st.plotly_chart(fig, use_container_width=True)
+    selected_result = dict(market_results).get(chart_symbol, {})
+    st.caption("Candle H1 terakhir ditutup (WITA): " + wita_text(get_candle_close_time(selected_result)))
 else:
-    st.info(
-        "Grafik belum tersedia karena data belum lolos validasi."
-    )
-
+    st.info("Grafik belum tersedia karena data H1 belum lolos validasi.")
 
 st.subheader("4 · Peringatan dan Kontrol Risiko")
-
-alerts = []
-
-for symbol, result in market_results:
-    status = result.get("status")
-
-    if status != "OK":
-        alerts.append(
-            f"{symbol}: "
-            f"{STATUS_LABELS.get(status, status)} — "
-            f"{result.get('reason', 'Data tidak valid')}"
-        )
-
-    elif result.get("risk") == "TINGGI":
-        alerts.append(
-            f"{symbol}: RISIKO TINGGI — "
-            f"{result.get('bias')}; "
-            + "; ".join(result.get("reasons", []))
-        )
-
 if alerts:
     for alert in alerts:
-        st.error(alert)
+        st.warning(alert)
 else:
-    st.success(
-        "Tidak ada peringatan risiko tinggi pada data yang lolos validasi. "
-        "Ini bukan konfirmasi bahwa kondisi pasar aman."
-    )
+    st.info("Tidak ada setup atau peringatan aktif yang terdeteksi. Ini bukan konfirmasi bahwa pasar aman.")
 
-
-if st.button("Kirim peringatan ke Telegram"):
-    if alerts:
-        ok, message = send_telegram(
-            "TEWS - PERINGATAN PASAR\n"
-            + "\n".join(alerts)
-        )
-
-        if ok:
-            st.success(message)
-        else:
-            st.warning(message)
+if st.button("Kirim ringkasan ke Telegram"):
+    if not alerts:
+        st.info("Tidak ada peringatan atau setup untuk dikirim.")
     else:
-        st.info("Tidak ada peringatan untuk dikirim.")
+        message = "TEWS — RINGKASAN PASAR\nWaktu WITA: " + snapshot_time.strftime("%d-%m-%Y %H:%M:%S") + "\n\n" + "\n".join(alerts)
+        ok, response_message = send_telegram(
+            message,
+            token=secret_value("TELEGRAM_BOT_TOKEN"),
+            chat_id=secret_value("TELEGRAM_CHAT_ID"),
+        )
+        st.success(response_message) if ok else st.warning(response_message)
 
-
-with st.expander("5 · Validasi dan batasan sistem"):
+with st.expander("5 · Metodologi, validasi, dan batasan"):
     st.markdown("""
-- Data kripto berasal dari OKX Public SWAP API.
-- Analisis hanya menggunakan candle yang sudah ditutup.
-- Usia data dihitung dari waktu penutupan candle terakhir.
-- RSI, EMA, ATR, dan rasio volume dihitung dari data candle tertutup.
-- Funding Rate dan Open Interest ditampilkan sebagai konteks tambahan.
-- Perubahan historis Open Interest belum dianalisis.
-- CVD, liquidation heatmap, order book imbalance, dan kalender ekonomi belum tersedia.
-- Label PANTAU BULLISH dan PANTAU BEARISH bukan sinyal entry otomatis.
-- Ambang risiko ATR masih berupa aturan awal dan belum dikalibrasi dengan backtest.
-- Data makro Yahoo Finance dapat tertunda.
-- Tidak ada order otomatis, pengelolaan posisi, atau akses saldo exchange.
-- Semua hasil perlu diverifikasi sebelum digunakan untuk keputusan trading.
+**Sumber dan perhitungan**
+- H1, Daily, Weekly, Funding Rate, dan Open Interest berasal dari OKX Public SWAP API.
+- Daily/Weekly memakai candle UTC (`1Dutc` dan `1Wutc`); hanya candle `confirm=1` yang digunakan.
+- EMA20/50/200, RSI14, ATR14, rasio volume, dan breakout/breakdown 20 candle dihitung dari candle tertutup.
+- Weekly menjadi penentu arah utama; Daily menjadi timeframe setup; risiko H1 tinggi memblokir setup.
+- BUY_SETUP/SELL_SETUP adalah kondisi pantauan, bukan rekomendasi entry atau jaminan profit.
+
+**Yang belum tersedia**
+- Historical Open Interest, CVD, liquidation heatmap, order-book imbalance, ETF flows, on-chain metrics, kalender ekonomi, backtest, dan persistent signal history.
+- Belum ada perhitungan entry, stop-loss, take-profit, position sizing, atau risk-per-trade yang sudah diuji.
+- Klasifikasi akumulasi/distribusi hanya kandidat berbasis struktur EMA, bukan bukti aktivitas institusi.
+
+**Pengamanan keputusan**
+- Data H1 kedaluwarsa, data D/W di bawah 210 candle, atau timestamp tidak valid akan memblokir setup.
+- Ambang risiko masih heuristik dan belum dikalibrasi melalui backtest per aset/timeframe.
+- Sistem hanya memakai endpoint publik. Tidak ada API key exchange, akses saldo, order, atau eksekusi otomatis.
+- Data makro Yahoo Finance adalah proksi dan dapat tertunda.
 """)
 
 st.caption(
-    "TEWS v0.5 · OKX Public Data · Pembaruan otomatis · "
-    "Zona waktu WITA · Hanya pemantauan"
+    f"TEWS v{APP_VERSION} · OKX Public Data · Daily + Weekly Regime · "
+    "WITA · Read-only / Manual review"
 )
